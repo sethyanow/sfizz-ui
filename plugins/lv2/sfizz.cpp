@@ -1028,7 +1028,7 @@ sfizz_lv2_check_num_voices(sfizz_plugin_t* self)
 static void
 sfizz_lv2_check_freewheeling(sfizz_plugin_t* self)
 {
-    if (*(self->freewheel_port) > 0)
+    if (*(self->freewheel_port) > 0 && !getenv("SFIZZ_NO_FREEWHEEL"))
     {
         sfizz_enable_freewheeling(self->synth);
     }
@@ -1049,6 +1049,9 @@ sfizz_lv2_check_stretch_tuning(sfizz_plugin_t* self)
     }
 }
 
+// A host can call work() inline from run() while this mutex is held.
+static thread_local spin_mutex_t *run_mutex = nullptr;
+
 static void
 run(LV2_Handle instance, uint32_t sample_count)
 {
@@ -1061,6 +1064,8 @@ run(LV2_Handle instance, uint32_t sample_count)
             memset(self->output_buffers[channel], 0, sample_count * sizeof(float));
         return;
     }
+    spin_mutex_t *previous_run_mutex = run_mutex;
+    run_mutex = self->synth_mutex;
 
     // Set up dedicated forges to write on their respective ports.
     const size_t automate_capacity = self->automate_port->atom.size;
@@ -1274,6 +1279,7 @@ run(LV2_Handle instance, uint32_t sample_count)
         self->resync_cc = false;
     }
 
+    run_mutex = previous_run_mutex;
     spin_mutex_unlock(self->synth_mutex);
 
 #if defined(PLUGIN_LV2_UI)
@@ -1716,7 +1722,20 @@ sfizz_lv2_respond_with_simple_atom(
     respond(handle, lv2_atom_total_size(&atom), &atom);
 }
 
-// This runs in a lower priority thread
+static void
+work_lock(spin_mutex_t *mutex)
+{
+    if (mutex != run_mutex)
+        spin_mutex_lock(mutex);
+}
+
+static void
+work_unlock(spin_mutex_t *mutex)
+{
+    if (mutex != run_mutex)
+        spin_mutex_unlock(mutex);
+}
+
 static LV2_Worker_Status
 work(LV2_Handle instance,
      LV2_Worker_Respond_Function respond,
@@ -1736,9 +1755,9 @@ work(LV2_Handle instance,
     {
         const char *sfz_file_path = (const char *)LV2_ATOM_BODY_CONST(atom);
 
-        spin_mutex_lock(self->synth_mutex);
+        work_lock(self->synth_mutex);
         bool success = sfizz_lv2_load_file(self, sfz_file_path);
-        spin_mutex_unlock(self->synth_mutex);
+        work_unlock(self->synth_mutex);
 
         if (!success) {
             lv2_log_error(&self->logger,
@@ -1753,9 +1772,9 @@ work(LV2_Handle instance,
     {
         const char *scala_file_path = (const char *)LV2_ATOM_BODY_CONST(atom);
 
-        spin_mutex_lock(self->synth_mutex);
+        work_lock(self->synth_mutex);
         bool success = sfizz_lv2_load_scala_file(self, scala_file_path);
-        spin_mutex_unlock(self->synth_mutex);
+        work_unlock(self->synth_mutex);
 
         if (success) {
             lv2_log_note(&self->logger, "[sfizz] Scala file loaded: %s\n", scala_file_path);
@@ -1771,9 +1790,9 @@ work(LV2_Handle instance,
     {
         const int num_voices = *(const int *)LV2_ATOM_BODY_CONST(atom);
 
-        spin_mutex_lock(self->synth_mutex);
+        work_lock(self->synth_mutex);
         sfizz_set_num_voices(self->synth, num_voices);
-        spin_mutex_unlock(self->synth_mutex);
+        work_unlock(self->synth_mutex);
 
         if (sfizz_get_num_voices(self->synth) == num_voices) {
             lv2_log_note(&self->logger, "[sfizz] Number of voices changed to: %d\n", num_voices);
@@ -1785,9 +1804,9 @@ work(LV2_Handle instance,
     {
         const unsigned int preload_size = *(const unsigned int *)LV2_ATOM_BODY_CONST(atom);
 
-        spin_mutex_lock(self->synth_mutex);
+        work_lock(self->synth_mutex);
         sfizz_set_preload_size(self->synth, preload_size);
-        spin_mutex_unlock(self->synth_mutex);
+        work_unlock(self->synth_mutex);
 
         if (sfizz_get_preload_size(self->synth) == preload_size) {
             lv2_log_note(&self->logger, "[sfizz] Preload size changed to: %d\n", preload_size);
@@ -1800,9 +1819,9 @@ work(LV2_Handle instance,
         const sfizz_oversampling_factor_t oversampling =
             *(const sfizz_oversampling_factor_t *)LV2_ATOM_BODY_CONST(atom);
 
-        spin_mutex_lock(self->synth_mutex);
+        work_lock(self->synth_mutex);
         sfizz_set_oversampling_factor(self->synth, oversampling);
-        spin_mutex_unlock(self->synth_mutex);
+        work_unlock(self->synth_mutex);
 
         if (sfizz_get_oversampling_factor(self->synth) == oversampling) {
             lv2_log_note(&self->logger, "[sfizz] Oversampling changed to: %d\n", oversampling);
@@ -1822,9 +1841,9 @@ work(LV2_Handle instance,
                         "[sfizz] File %s seems to have been updated, reloading\n",
                         self->sfz_file_path);
 
-            spin_mutex_lock(self->synth_mutex);
+            work_lock(self->synth_mutex);
             bool success = sfizz_lv2_load_file(self, self->sfz_file_path);
-            spin_mutex_unlock(self->synth_mutex);
+            work_unlock(self->synth_mutex);
 
             if (!success) {
                 lv2_log_error(&self->logger,
@@ -1840,9 +1859,9 @@ work(LV2_Handle instance,
                         "[sfizz] Scala file %s seems to have been updated, reloading\n",
                         self->scala_file_path);
 
-            spin_mutex_lock(self->synth_mutex);
+            work_lock(self->synth_mutex);
             bool success = sfizz_lv2_load_scala_file(self, self->scala_file_path);
-            spin_mutex_unlock(self->synth_mutex);
+            work_unlock(self->synth_mutex);
 
             if (success) {
                 lv2_log_note(&self->logger, "[sfizz] Scala file loaded: %s\n", self->scala_file_path);
